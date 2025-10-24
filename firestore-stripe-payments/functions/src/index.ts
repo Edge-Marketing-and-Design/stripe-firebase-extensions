@@ -26,6 +26,7 @@ import {
   findCustomerDocByStripeId,
   findCustomerDocByUid,
 } from './utils';
+import { withTenantStripe } from './helpers/stripe';
 import { handleCheckoutSessionCreation } from './handlers/checkout-session-creation';
 import { handleWebhookEvents as handleWebhookEventsHandler } from './handlers/webhook-events';
 
@@ -106,6 +107,10 @@ export const createPortalLink = functions.https.onCall(
         );
       }
 
+      const { stripe: tenantStripe, stripeOptions } = await withTenantStripe(
+        orgId,
+      );
+
       // Get stripe customer id
       let customerRecord = (
         await getOrgScopedDoc(
@@ -143,7 +148,10 @@ export const createPortalLink = functions.https.onCall(
         // stripe@11.2.0 (API version 2022-12-06)
         (params as any).flow_data = flow_data;
       }
-      const session = await stripe.billingPortal.sessions.create(params);
+      const session = await tenantStripe.billingPortal.sessions.create(
+        params,
+        stripeOptions,
+      );
       logs.createdBillingPortalLink(uid);
       return session;
     } catch (error) {
@@ -167,21 +175,24 @@ const deleteStripeCustomer = async ({
   customerDocRef?: FirebaseFirestore.DocumentReference;
 }) => {
   try {
-    // Delete their customer object.
-    // Deleting the customer object will immediately cancel all their active subscriptions.
-    await stripe.customers.del(stripeId);
-    logs.customerDeleted(stripeId);
+    let resolvedCustomerRef: FirebaseFirestore.DocumentReference | null =
+      customerDocRef ?? null;
+    let resolvedOrgId: string | null =
+      customerDocRef?.parent?.parent?.id ?? null;
 
-    const resolvedCustomerRef: FirebaseFirestore.DocumentReference | null =
-      customerDocRef ??
-      (await (async () => {
-        const byStripe = await findCustomerDocByStripeId(stripeId);
-        if (byStripe) {
-          return byStripe.doc.ref;
-        }
+    if (!resolvedCustomerRef) {
+      const byStripe = await findCustomerDocByStripeId(stripeId);
+      if (byStripe) {
+        resolvedCustomerRef = byStripe.doc.ref;
+        resolvedOrgId = byStripe.orgId ?? resolvedOrgId;
+      } else {
         const byUid = await findCustomerDocByUid(uid);
-        return byUid?.doc.ref ?? null;
-      })());
+        if (byUid) {
+          resolvedCustomerRef = byUid.doc.ref;
+          resolvedOrgId = byUid.orgId ?? resolvedOrgId;
+        }
+      }
+    }
 
     if (!resolvedCustomerRef) {
       logs.customerDeletionError(
@@ -192,6 +203,15 @@ const deleteStripeCustomer = async ({
       );
       return;
     }
+
+    const stripeContext = resolvedOrgId
+      ? await withTenantStripe(resolvedOrgId)
+      : { stripe, stripeOptions: {} as Stripe.RequestOptions };
+
+    // Delete their customer object.
+    // Deleting the customer object will immediately cancel all their active subscriptions.
+    await stripeContext.stripe.customers.del(stripeId, stripeContext.stripeOptions);
+    logs.customerDeleted(stripeId);
 
     // Mark all their subscriptions as cancelled in Firestore.
     const update = {

@@ -1,6 +1,19 @@
 import * as admin from 'firebase-admin';
 import { handleCheckoutSessionCreation } from '../../../../src/handlers/checkout-session-creation';
 import { createCustomerRecord } from '../../../../src/utils';
+import { withTenantStripe } from '../../../../src/helpers/stripe';
+
+jest.mock('../../../../src/helpers/stripe');
+
+const mockCheckoutSessionCreate = jest.fn();
+const mockPaymentIntentsCreate = jest.fn();
+const mockSetupIntentsCreate = jest.fn();
+const mockSubscriptionsCreate = jest.fn();
+const mockEphemeralKeysCreate = jest.fn();
+
+const withTenantStripeMock = withTenantStripe as jest.MockedFunction<
+  typeof withTenantStripe
+>;
 
 // Mock Firebase Admin
 jest.mock('firebase-admin', () => ({
@@ -26,6 +39,35 @@ describe('Customer Record Creation Logic', () => {
   >;
 
   beforeEach(() => {
+    jest.clearAllMocks();
+
+    mockCheckoutSessionCreate.mockResolvedValue({
+      id: 'cs_test_123',
+      url: 'https://example.com/checkout',
+    });
+    mockPaymentIntentsCreate.mockResolvedValue({
+      client_secret: 'pi_secret',
+    });
+    mockSetupIntentsCreate.mockResolvedValue({
+      client_secret: 'si_secret',
+    });
+    mockSubscriptionsCreate.mockResolvedValue({
+      latest_invoice: { payment_intent: { client_secret: 'pi_secret' } },
+    });
+    mockEphemeralKeysCreate.mockResolvedValue({ secret: 'ek_secret' });
+
+    withTenantStripeMock.mockResolvedValue({
+      stripe: {
+        checkout: { sessions: { create: mockCheckoutSessionCreate } },
+        paymentIntents: { create: mockPaymentIntentsCreate },
+        setupIntents: { create: mockSetupIntentsCreate },
+        subscriptions: { create: mockSubscriptionsCreate },
+        ephemeralKeys: { create: mockEphemeralKeysCreate },
+      },
+      cfg: {},
+      stripeOptions: {},
+    });
+
     // Setup Auth mock
     mockAuth = {
       getUser: jest.fn(),
@@ -42,8 +84,6 @@ describe('Customer Record Creation Logic', () => {
     >;
 
     (admin.auth as jest.Mock).mockReturnValue(mockAuth);
-
-    jest.clearAllMocks();
   });
 
   it('should create new customer record when customer does not have stripeId', async () => {

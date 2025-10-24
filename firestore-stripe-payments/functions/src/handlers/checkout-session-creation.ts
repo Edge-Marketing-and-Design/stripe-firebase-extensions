@@ -18,9 +18,10 @@ import * as admin from 'firebase-admin';
 import * as functions from 'firebase-functions/v1';
 import Stripe from 'stripe';
 import * as logs from '../logs';
-import config, { apiVersion, stripe } from '../config';
+import config, { apiVersion } from '../config';
 import { Timestamp } from 'firebase-admin/firestore';
 import { createCustomerRecord } from '../utils';
+import { withTenantStripe } from '../helpers/stripe';
 
 export const handleCheckoutSessionCreation = async (
   snap: functions.firestore.QueryDocumentSnapshot,
@@ -69,6 +70,9 @@ export const handleCheckoutSessionCreation = async (
       );
     }
 
+    const { stripe: tenantStripe, cfg, stripeOptions } =
+      await withTenantStripe(orgId);
+
     const parentRef = snap.ref.parent?.parent;
     if (!parentRef) {
       throw new Error('Invalid document reference, no parent collection found');
@@ -94,6 +98,26 @@ export const handleCheckoutSessionCreation = async (
     }
     // @ts-ignore
     const customer = customerRecord.stripeId;
+
+    const computeLineItemsSubtotal = () => {
+      if (typeof amount === 'number') {
+        return amount;
+      }
+      if (Array.isArray(line_items)) {
+        return line_items.reduce((sum, item) => {
+          const quantity = (item as any)?.quantity ?? 1;
+          if (typeof (item as any)?.amount === 'number') {
+            return sum + ((item as any).amount as number) * quantity;
+          }
+          const priceData = (item as any)?.price_data;
+          if (priceData && typeof priceData.unit_amount === 'number') {
+            return sum + priceData.unit_amount * quantity;
+          }
+          return sum;
+        }, 0);
+      }
+      return 0;
+    };
 
     if (client === 'web') {
       // Get shipping countries
@@ -162,6 +186,27 @@ export const handleCheckoutSessionCreation = async (
           };
         }
       }
+      if (cfg.stripeMode === 'connect' && cfg.stripeAccountId) {
+        const feePct = cfg.applicationFeePercent ?? 0;
+        if (mode === 'payment') {
+          const baseAmount = computeLineItemsSubtotal();
+          const feeAmount = Math.round(baseAmount * (feePct / 100));
+          sessionCreateParams.payment_intent_data = {
+            ...(sessionCreateParams.payment_intent_data ?? {}),
+            ...(feeAmount > 0 ? { application_fee_amount: feeAmount } : {}),
+            transfer_data: { destination: cfg.stripeAccountId },
+          };
+        } else if (mode === 'subscription') {
+          sessionCreateParams.subscription_data = {
+            ...(sessionCreateParams.subscription_data ?? {}),
+            transfer_data: { destination: cfg.stripeAccountId },
+          };
+          if (feePct > 0) {
+            sessionCreateParams.subscription_data.application_fee_percent =
+              feePct;
+          }
+        }
+      }
       if (automatic_tax) {
         sessionCreateParams.automatic_tax = {
           enabled: true,
@@ -190,9 +235,9 @@ export const handleCheckoutSessionCreation = async (
       }
       if (client_reference_id)
         sessionCreateParams.client_reference_id = client_reference_id;
-      const session = await stripe.checkout.sessions.create(
+      const session = await tenantStripe.checkout.sessions.create(
         sessionCreateParams,
-        { idempotencyKey: context.params.id },
+        { ...stripeOptions, idempotencyKey: context.params.id },
       );
       await snap.ref.set(
         {
@@ -226,21 +271,35 @@ export const handleCheckoutSessionCreation = async (
           paymentIntentCreateParams.automatic_payment_methods =
             automatic_payment_methods;
         }
-        const paymentIntent = await stripe.paymentIntents.create(
+        if (cfg.stripeMode === 'connect' && cfg.stripeAccountId) {
+          const feePct = cfg.applicationFeePercent ?? 0;
+          const feeAmount = Math.round(amount * (feePct / 100));
+          paymentIntentCreateParams.transfer_data = {
+            destination: cfg.stripeAccountId,
+          };
+          if (feeAmount > 0) {
+            paymentIntentCreateParams.application_fee_amount = feeAmount;
+          }
+        }
+        const paymentIntent = await tenantStripe.paymentIntents.create(
           paymentIntentCreateParams,
+          stripeOptions,
         );
         // @ts-ignore
         paymentIntentClientSecret = paymentIntent.client_secret;
       } else if (mode === 'setup') {
-        const setupIntent = await stripe.setupIntents.create({
-          customer,
-          metadata,
-          payment_method_types: payment_method_types ?? ['card'],
-        });
+        const setupIntent = await tenantStripe.setupIntents.create(
+          {
+            customer,
+            metadata,
+            payment_method_types: payment_method_types ?? ['card'],
+          },
+          stripeOptions,
+        );
         // @ts-ignore
         setupIntentClientSecret = setupIntent.client_secret;
       } else if (mode === 'subscription') {
-        const subscription = await stripe.subscriptions.create({
+        const subscriptionParams: Stripe.SubscriptionCreateParams = {
           customer,
           items: [{ price }],
           trial_period_days: trial_period_days,
@@ -249,7 +308,20 @@ export const handleCheckoutSessionCreation = async (
           metadata: {
             firebaseUserUID: context.params.id,
           },
-        });
+        };
+        if (cfg.stripeMode === 'connect' && cfg.stripeAccountId) {
+          const feePct = cfg.applicationFeePercent ?? 0;
+          subscriptionParams.transfer_data = {
+            destination: cfg.stripeAccountId,
+          };
+          if (feePct > 0) {
+            subscriptionParams.application_fee_percent = feePct;
+          }
+        }
+        const subscription = await tenantStripe.subscriptions.create(
+          subscriptionParams,
+          stripeOptions,
+        );
 
         paymentIntentClientSecret =
           // @ts-ignore
@@ -257,9 +329,9 @@ export const handleCheckoutSessionCreation = async (
       } else {
         throw new Error(`Mode '${mode} is not supported for 'client:mobile'!`);
       }
-      const ephemeralKey = await stripe.ephemeralKeys.create(
+      const ephemeralKey = await tenantStripe.ephemeralKeys.create(
         { customer },
-        { apiVersion: apiVersion },
+        { ...stripeOptions, apiVersion: apiVersion },
       );
       await snap.ref.set(
         {

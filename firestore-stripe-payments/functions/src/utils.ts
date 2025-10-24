@@ -27,6 +27,7 @@ import config from './config';
 import { stripe } from './config';
 import Stripe from 'stripe';
 import { FieldPath, Timestamp } from 'firebase-admin/firestore';
+import { withTenantStripe } from './helpers/stripe';
 
 export interface CustomerDocLookup {
   doc: FirebaseFirestore.QueryDocumentSnapshot<FirebaseFirestore.DocumentData>;
@@ -200,7 +201,13 @@ export const createCustomerRecord = async ({
     };
     if (email) customerData.email = email;
     if (phone) customerData.phone = phone;
-    const customer = await stripe.customers.create(customerData);
+    const { stripe: tenantStripe, stripeOptions } = await withTenantStripe(
+      orgId,
+    );
+    const customer = await tenantStripe.customers.create(
+      customerData,
+      stripeOptions,
+    );
 
     // Add a mapping record in Cloud Firestore.
     const customerRecord = {
