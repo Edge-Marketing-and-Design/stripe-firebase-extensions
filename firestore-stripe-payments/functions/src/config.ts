@@ -20,6 +20,7 @@ import Stripe from 'stripe';
 export interface ExtensionConfig {
   stripeSecretKey: string;
   stripeWebhookSecret?: string;
+  orgCollectionPath: string;
   productsCollectionPath: string;
   customersCollectionPath: string;
   stripeConfigCollectionPath?: string;
@@ -31,6 +32,7 @@ export interface ExtensionConfig {
 const config: ExtensionConfig = {
   stripeSecretKey: process.env.STRIPE_API_KEY as string,
   stripeWebhookSecret: process.env.STRIPE_WEBHOOK_SECRET,
+  orgCollectionPath: process.env.ORG_COLLECTION as string,
   productsCollectionPath: process.env.PRODUCTS_COLLECTION as string,
   customersCollectionPath: process.env.CUSTOMERS_COLLECTION as string,
   stripeConfigCollectionPath: process.env.STRIPE_CONFIG_COLLECTION,

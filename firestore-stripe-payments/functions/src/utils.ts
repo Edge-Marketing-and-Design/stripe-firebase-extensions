@@ -26,7 +26,32 @@ import * as logs from './logs';
 import config from './config';
 import { stripe } from './config';
 import Stripe from 'stripe';
-import { Timestamp } from 'firebase-admin/firestore';
+import { FieldPath, Timestamp } from 'firebase-admin/firestore';
+
+export interface CustomerDocLookup {
+  doc: FirebaseFirestore.QueryDocumentSnapshot<FirebaseFirestore.DocumentData>;
+  orgId: string | null;
+}
+
+export interface ProductDocLookup {
+  doc: FirebaseFirestore.QueryDocumentSnapshot<FirebaseFirestore.DocumentData>;
+  orgId: string | null;
+}
+
+export const getOrgCollectionPath = (orgId: string, collection: string) =>
+  `${config.orgCollectionPath}/${orgId}/${collection}`;
+
+export const getOrgCollection = (
+  orgId: string,
+  collection: string,
+): FirebaseFirestore.CollectionReference =>
+  admin.firestore().collection(getOrgCollectionPath(orgId, collection));
+
+export const getOrgDoc = (
+  orgId: string,
+  collection: string,
+  docId: string,
+) => getOrgCollection(orgId, collection).doc(docId);
 
 /**
  * Prefix Stripe metadata keys with `stripe_metadata_` to be spread onto Product and Price docs in Cloud Firestore.
@@ -43,6 +68,7 @@ export const prefixMetadata = (metadata: object) =>
 export const createProductRecord = async (
   product: Stripe.Product,
 ): Promise<void> => {
+  const orgId = await resolveOrgIdForProduct(product);
   const { firebaseRole, ...rawMetadata } = product.metadata;
 
   const productData: Product = {
@@ -55,12 +81,99 @@ export const createProductRecord = async (
     tax_code: product.tax_code ?? null,
     ...prefixMetadata(rawMetadata),
   };
-  await admin
-    .firestore()
-    .collection(config.productsCollectionPath)
-    .doc(product.id)
-    .set(productData, { merge: true });
+  await getOrgDoc(orgId, config.productsCollectionPath, product.id).set(
+    productData,
+    { merge: true },
+  );
   logs.firestoreDocCreated(config.productsCollectionPath, product.id);
+};
+
+export const findCustomerDocByStripeId = async (
+  stripeCustomerId: string,
+): Promise<CustomerDocLookup | null> => {
+  const customersSnap = await admin
+    .firestore()
+    .collectionGroup(config.customersCollectionPath)
+    .where('stripeId', '==', stripeCustomerId)
+    .get();
+
+  if (customersSnap.size > 1) {
+    throw new Error(
+      `Multiple customer records found for Stripe customer [${stripeCustomerId}].`,
+    );
+  }
+
+  if (customersSnap.size === 0) {
+    return null;
+  }
+
+  const doc = customersSnap.docs[0];
+  const orgId = doc.ref.parent?.parent?.id ?? null;
+  return { doc, orgId };
+};
+
+export const findCustomerDocByUid = async (
+  uid: string,
+): Promise<CustomerDocLookup | null> => {
+  const customersSnap = await admin
+    .firestore()
+    .collectionGroup(config.customersCollectionPath)
+    .where(FieldPath.documentId(), '==', uid)
+    .get();
+
+  if (customersSnap.size > 1) {
+    throw new Error(
+      `Multiple customer records found for Firebase user [${uid}].`,
+    );
+  }
+
+  if (customersSnap.size === 0) {
+    return null;
+  }
+
+  const doc = customersSnap.docs[0];
+  const orgId = doc.ref.parent?.parent?.id ?? null;
+  return { doc, orgId };
+};
+
+export const findProductDocByStripeId = async (
+  productId: string,
+): Promise<ProductDocLookup | null> => {
+  const productsSnap = await admin
+    .firestore()
+    .collectionGroup(config.productsCollectionPath)
+    .where(FieldPath.documentId(), '==', productId)
+    .get();
+
+  if (productsSnap.size > 1) {
+    throw new Error(
+      `Multiple product records found for Stripe product [${productId}].`,
+    );
+  }
+
+  if (productsSnap.size === 0) {
+    return null;
+  }
+
+  const doc = productsSnap.docs[0];
+  const orgId = doc.ref.parent?.parent?.id ?? null;
+  return { doc, orgId };
+};
+
+const resolveOrgIdForProduct = async (
+  product: Stripe.Product,
+): Promise<string> => {
+  const metadataOrg = (product.metadata?.orgId as string | undefined)?.trim();
+  if (metadataOrg) {
+    return metadataOrg;
+  }
+  const existingDoc = await findProductDocByStripeId(product.id);
+  if (existingDoc?.orgId) {
+    return existingDoc.orgId;
+  }
+  throw new Error(
+    `Unable to resolve organisation for Stripe product [${product.id}]. Ensure the product metadata contains an orgId.`,
+  );
 };
 
 /**
@@ -70,16 +183,19 @@ export const createCustomerRecord = async ({
   email,
   uid,
   phone,
+  orgId,
 }: {
   email?: string;
   phone?: string;
   uid: string;
+  orgId: string;
 }) => {
   try {
     logs.creatingCustomer(uid);
     const customerData: CustomerData = {
       metadata: {
         firebaseUID: uid,
+        orgId,
       },
     };
     if (email) customerData.email = email;
@@ -95,11 +211,10 @@ export const createCustomerRecord = async ({
       }/customers/${customer.id}`,
     };
     if (phone) (customerRecord as any).phone = phone;
-    await admin
-      .firestore()
-      .collection(config.customersCollectionPath)
-      .doc(uid)
-      .set(customerRecord, { merge: true });
+    await getOrgDoc(orgId, config.customersCollectionPath, uid).set(
+      customerRecord,
+      { merge: true },
+    );
     logs.customerCreated(customer.id, customer.livemode);
     return customerRecord;
   } catch (error) {
@@ -128,16 +243,17 @@ export const manageSubscriptionStatusChange = async (
   customerId: string,
   createAction: boolean,
 ): Promise<void> => {
-  // Get customer's UID from Firestore
-  const customersSnap = await admin
-    .firestore()
-    .collection(config.customersCollectionPath)
-    .where('stripeId', '==', customerId)
-    .get();
-  if (customersSnap.size !== 1) {
+  const customerLookup = await findCustomerDocByStripeId(customerId);
+  if (!customerLookup) {
     throw new Error('User not found!');
   }
-  const uid = customersSnap.docs[0].id;
+  const { doc: customerDoc, orgId } = customerLookup;
+  if (!orgId) {
+    throw new Error(
+      `Missing organisation context for customer [${customerId}]`,
+    );
+  }
+  const uid = customerDoc.id;
   // Retrieve latest subscription status and write it to the Firestore
   const subscription = await stripe.subscriptions.retrieve(subscriptionId, {
     expand: ['default_payment_method', 'items.data.price.product'],
@@ -145,12 +261,14 @@ export const manageSubscriptionStatusChange = async (
   const price: Stripe.Price = subscription.items.data[0].price;
   const prices = [];
   for (const item of subscription.items.data) {
+    const stripeProduct = item.price.product as Stripe.Product | string;
+    const productId =
+      typeof stripeProduct === 'string'
+        ? stripeProduct
+        : (stripeProduct as Stripe.Product).id;
     prices.push(
       // @ts-ignore
-      admin
-        .firestore()
-        .collection(config.productsCollectionPath)
-        .doc((item.price.product as Stripe.Product).id)
+      getOrgDoc(orgId, config.productsCollectionPath, productId)
         .collection('prices')
         .doc(item.price.id),
     );
@@ -158,9 +276,7 @@ export const manageSubscriptionStatusChange = async (
   const product: Stripe.Product = price.product as Stripe.Product;
   const role = product.metadata.firebaseRole ?? null;
   // Get reference to subscription doc in Cloud Firestore.
-  const subsDbRef = customersSnap.docs[0].ref
-    .collection('subscriptions')
-    .doc(subscription.id);
+  const subsDbRef = customerDoc.ref.collection('subscriptions').doc(subscription.id);
   // Update with new Subscription status
   const subscriptionData: Subscription = {
     metadata: subscription.metadata,
@@ -169,14 +285,8 @@ export const manageSubscriptionStatusChange = async (
     stripeLink: `https://dashboard.stripe.com${
       subscription.livemode ? '' : '/test'
     }/subscriptions/${subscription.id}`,
-    product: admin
-      .firestore()
-      .collection(config.productsCollectionPath)
-      .doc(product.id),
-    price: admin
-      .firestore()
-      .collection(config.productsCollectionPath)
-      .doc(product.id)
+    product: getOrgDoc(orgId, config.productsCollectionPath, product.id),
+    price: getOrgDoc(orgId, config.productsCollectionPath, product.id)
       .collection('prices')
       .doc(price.id),
     prices,
@@ -253,6 +363,22 @@ export const insertPriceRecord = async (price: Stripe.Price): Promise<void> => {
     // Tiers aren't included by default, we need to retireve and expand.
     price = await stripe.prices.retrieve(price.id, { expand: ['tiers'] });
 
+  let orgId =
+    (price.metadata?.orgId as string | undefined)?.trim() ?? undefined;
+  if (!orgId) {
+    const productId =
+      typeof price.product === 'string'
+        ? (price.product as string)
+        : (price.product as Stripe.Product).id;
+    const productLookup = await findProductDocByStripeId(productId);
+    if (!productLookup?.orgId) {
+      throw new Error(
+        `Unable to resolve organisation for Stripe price [${price.id}]. Ensure the associated product includes org metadata.`,
+      );
+    }
+    orgId = productLookup.orgId;
+  }
+
   const priceData: Price = {
     active: price.active,
     billing_scheme: price.billing_scheme,
@@ -273,11 +399,15 @@ export const insertPriceRecord = async (price: Stripe.Price): Promise<void> => {
     product: price.product,
     ...prefixMetadata(price.metadata),
   };
-  const dbRef = admin
-    .firestore()
-    .collection(config.productsCollectionPath)
-    .doc(price.product as string)
-    .collection('prices');
+  const productId =
+    typeof price.product === 'string'
+      ? (price.product as string)
+      : (price.product as Stripe.Product).id;
+  const dbRef = getOrgDoc(
+    orgId,
+    config.productsCollectionPath,
+    productId,
+  ).collection('prices');
   await dbRef.doc(price.id).set(priceData, { merge: true });
   logs.firestoreDocCreated('prices', price.id);
 };
@@ -288,6 +418,12 @@ export const insertPriceRecord = async (price: Stripe.Price): Promise<void> => {
 export const insertTaxRateRecord = async (
   taxRate: Stripe.TaxRate,
 ): Promise<void> => {
+  const orgId = (taxRate.metadata?.orgId as string | undefined)?.trim();
+  if (!orgId) {
+    throw new Error(
+      `Unable to resolve organisation for Stripe tax rate [${taxRate.id}].`,
+    );
+  }
   const taxRateData: TaxRate = {
     ...taxRate,
     // @ts-ignore
@@ -295,10 +431,7 @@ export const insertTaxRateRecord = async (
   };
   // @ts-ignore
   delete taxRateData.metadata;
-  await admin
-    .firestore()
-    .collection(config.productsCollectionPath)
-    .doc('tax_rates')
+  await getOrgDoc(orgId, config.productsCollectionPath, 'tax_rates')
     .collection('tax_rates')
     .doc(taxRate.id)
     .set(taxRateData);
@@ -309,17 +442,19 @@ export const insertTaxRateRecord = async (
  * Add invoice objects to Cloud Firestore.
  */
 export const insertInvoiceRecord = async (invoice: Stripe.Invoice) => {
-  // Get customer's UID from Firestore
-  const customersSnap = await admin
-    .firestore()
-    .collection(config.customersCollectionPath)
-    .where('stripeId', '==', invoice.customer)
-    .get();
-  if (customersSnap.size !== 1) {
+  const customerId = invoice.customer as string;
+  const customerLookup = await findCustomerDocByStripeId(customerId);
+  if (!customerLookup) {
     throw new Error('User not found!');
   }
+  const { doc: customerDoc, orgId } = customerLookup;
+  if (!orgId) {
+    throw new Error(
+      `Missing organisation context for customer [${customerId}]`,
+    );
+  }
   // Write to invoice to a subcollection on the subscription doc.
-  await customersSnap.docs[0].ref
+  await customerDoc.ref
     .collection('subscriptions')
     .doc(invoice.subscription as string)
     .collection('invoices')
@@ -328,15 +463,15 @@ export const insertInvoiceRecord = async (invoice: Stripe.Invoice) => {
 
   const prices = [];
   for (const item of invoice.lines.data) {
+    const stripeProduct = item.price.product as Stripe.Product | string;
+    const productId =
+      typeof stripeProduct === 'string'
+        ? stripeProduct
+        : (stripeProduct as Stripe.Product).id;
     prices.push(
       // @ts-ignore
-      admin
-        .firestore()
-        .collection(config.productsCollectionPath)
-        // @ts-ignore
-        .doc(item.price.product as string)
+      getOrgDoc(orgId, config.productsCollectionPath, productId)
         .collection('prices')
-        // @ts-ignore
         .doc(item.price.id),
     );
   }
@@ -345,7 +480,7 @@ export const insertInvoiceRecord = async (invoice: Stripe.Invoice) => {
   const recordId: string = (invoice.payment_intent as string) ?? invoice.id;
 
   // Update subscription payment with price data
-  await customersSnap.docs[0].ref
+  await customerDoc.ref
     .collection('payments')
     .doc(recordId)
     .set({ prices }, { merge: true });
@@ -359,14 +494,16 @@ export const insertPaymentRecord = async (
   payment: Stripe.PaymentIntent,
   checkoutSession?: Stripe.Checkout.Session,
 ) => {
-  // Get customer's UID from Firestore
-  const customersSnap = await admin
-    .firestore()
-    .collection(config.customersCollectionPath)
-    .where('stripeId', '==', payment.customer)
-    .get();
-  if (customersSnap.size !== 1) {
+  const customerId = payment.customer as string;
+  const customerLookup = await findCustomerDocByStripeId(customerId);
+  if (!customerLookup) {
     throw new Error('User not found!');
+  }
+  const { doc: customerDoc, orgId } = customerLookup;
+  if (!orgId) {
+    throw new Error(
+      `Missing organisation context for customer [${customerId}]`,
+    );
   }
   if (checkoutSession) {
     const lineItems = await stripe.checkout.sessions.listLineItems(
@@ -374,15 +511,15 @@ export const insertPaymentRecord = async (
     );
     const prices = [];
     for (const item of lineItems.data) {
+      const stripeProduct = item.price.product as Stripe.Product | string;
+      const productId =
+        typeof stripeProduct === 'string'
+          ? stripeProduct
+          : (stripeProduct as Stripe.Product).id;
       prices.push(
         // @ts-ignore
-        admin
-          .firestore()
-          .collection(config.productsCollectionPath)
-          // @ts-ignore
-          .doc(item.price.product as string)
+        getOrgDoc(orgId, config.productsCollectionPath, productId)
           .collection('prices')
-          // @ts-ignore
           .doc(item.price.id),
       );
     }
@@ -390,7 +527,7 @@ export const insertPaymentRecord = async (
     payment['items'] = lineItems.data;
   }
   // Write to invoice to a subcollection on the customer doc.
-  await customersSnap.docs[0].ref
+  await customerDoc.ref
     .collection('payments')
     .doc(payment.id)
     .set(payment, { merge: true });
@@ -404,21 +541,29 @@ export const deleteProductOrPrice = async (
   pr: Stripe.Product | Stripe.Price,
 ) => {
   if (pr.object === 'product') {
-    await admin
-      .firestore()
-      .collection(config.productsCollectionPath)
-      .doc(pr.id)
-      .delete();
+    const orgId =
+      (pr.metadata?.orgId as string | undefined)?.trim() ??
+      (await findProductDocByStripeId(pr.id))?.orgId;
+    if (!orgId) {
+      throw new Error(
+        `Unable to resolve organisation for product deletion [${pr.id}].`,
+      );
+    }
+    await getOrgDoc(orgId, config.productsCollectionPath, pr.id).delete();
     logs.firestoreDocDeleted(config.productsCollectionPath, pr.id);
   }
   if (pr.object === 'price') {
-    await admin
-      .firestore()
-      .collection(config.productsCollectionPath)
-      .doc((pr as Stripe.Price).product as string)
-      .collection('prices')
-      .doc(pr.id)
-      .delete();
+    const productId =
+      typeof (pr as Stripe.Price).product === 'string'
+        ? ((pr as Stripe.Price).product as string)
+        : ((pr as Stripe.Price).product as Stripe.Product).id;
+    const productLookup = await findProductDocByStripeId(productId);
+    if (!productLookup?.orgId) {
+      throw new Error(
+        `Unable to resolve organisation for price deletion [${pr.id}].`,
+      );
+    }
+    await productLookup.doc.ref.collection('prices').doc(pr.id).delete();
     logs.firestoreDocDeleted('prices', pr.id);
   }
 };

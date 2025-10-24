@@ -62,6 +62,13 @@ export const handleCheckoutSessionCreation = async (
   try {
     logs.creatingCheckoutSession(context.params.id);
 
+    const { orgId } = context.params as { orgId?: string };
+    if (!orgId) {
+      throw new Error(
+        'Missing orgId in checkout session creation context parameters.',
+      );
+    }
+
     const parentRef = snap.ref.parent?.parent;
     if (!parentRef) {
       throw new Error('Invalid document reference, no parent collection found');
@@ -76,6 +83,7 @@ export const handleCheckoutSessionCreation = async (
         uid: context.params.uid,
         email,
         phone: phoneNumber,
+        orgId,
       });
 
       if (!newCustomerRecord) {
@@ -95,8 +103,10 @@ export const handleCheckoutSessionCreation = async (
               await admin
                 .firestore()
                 .collection(
-                  config.stripeConfigCollectionPath ||
-                    config.productsCollectionPath,
+                  `${config.orgCollectionPath}/${orgId}/${
+                    config.stripeConfigCollectionPath ||
+                    config.productsCollectionPath
+                  }`,
                 )
                 .doc('shipping_countries')
                 .get()

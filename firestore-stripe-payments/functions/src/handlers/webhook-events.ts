@@ -14,7 +14,6 @@
  * limitations under the License.
  */
 
-import * as admin from 'firebase-admin';
 import * as functions from 'firebase-functions/v1';
 import Stripe from 'stripe';
 import * as logs from '../logs';
@@ -22,6 +21,7 @@ import config, { getEventChannel, stripe } from '../config';
 import {
   createProductRecord,
   deleteProductOrPrice,
+  findCustomerDocByStripeId,
   insertInvoiceRecord,
   insertPaymentRecord,
   insertPriceRecord,
@@ -131,13 +131,11 @@ export const handleWebhookEvents = async (
             await insertPaymentRecord(paymentIntent, checkoutSession);
           }
           if (checkoutSession.tax_id_collection?.enabled) {
-            const customersSnap = await admin
-              .firestore()
-              .collection(config.customersCollectionPath)
-              .where('stripeId', '==', checkoutSession.customer as string)
-              .get();
-            if (customersSnap.size === 1) {
-              customersSnap.docs[0].ref.set(
+            const customerLookup = await findCustomerDocByStripeId(
+              checkoutSession.customer as string,
+            );
+            if (customerLookup) {
+              await customerLookup.doc.ref.set(
                 // @ts-ignore
                 checkoutSession.customer_details,
                 { merge: true },

@@ -257,7 +257,7 @@ export const updateInvoice = functions.handler.https.onRequest(
 
     const invoicesInFirestore = await admin
       .firestore()
-      .collection(config.invoicesCollectionPath)
+      .collectionGroup(config.invoicesCollectionPath)
       .where('stripeInvoiceId', '==', invoice.id)
       .get();
 
@@ -276,6 +276,18 @@ export const updateInvoice = functions.handler.https.onRequest(
         : invoice.status;
 
     const doc = invoicesInFirestore.docs[0];
+    const subscriptionDocRef = doc.ref.parent.parent;
+    const customerDocRef = subscriptionDocRef?.parent?.parent;
+    const orgDocRef = customerDocRef?.parent?.parent;
+    const orgId = orgDocRef?.id ?? null;
+    const customerId = customerDocRef?.id ?? null;
+
+    if (orgId && customerId) {
+      functions.logger.debug(
+        `Routing invoice update for org [${orgId}] and customer [${customerId}]`,
+      );
+    }
+
     await doc.ref.update({
       stripeInvoiceStatus: invoiceStatus,
       lastStripeEvent: eventType,

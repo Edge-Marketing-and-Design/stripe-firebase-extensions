@@ -64,7 +64,7 @@ describe('Customer Record Creation Logic', () => {
     };
 
     const mockContext = {
-      params: { uid: 'user123', id: 'session123' },
+      params: { uid: 'user123', id: 'session123', orgId: 'org_1' },
     };
 
     // Mock existing customer without stripeId
@@ -99,6 +99,7 @@ describe('Customer Record Creation Logic', () => {
       uid: 'user123',
       email: 'user@example.com',
       phone: '+1234567890',
+      orgId: 'org_1',
     });
   });
 
@@ -119,7 +120,7 @@ describe('Customer Record Creation Logic', () => {
     };
 
     const mockContext = {
-      params: { uid: 'user123', id: 'session123' },
+      params: { uid: 'user123', id: 'session123', orgId: 'org_1' },
     };
 
     // Act
