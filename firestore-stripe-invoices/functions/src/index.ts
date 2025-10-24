@@ -21,8 +21,9 @@ import { InvoicePayload, OrderItem } from './interfaces';
 import * as logs from './logs';
 import config from './config';
 import { relevantInvoiceEvents } from './events';
+import { withTenantStripe } from './helpers/stripe';
 
-const stripe = new Stripe(config.stripeSecretKey, {
+const baseStripe = new Stripe(config.stripeSecretKey, {
   apiVersion: '2020-03-02',
   // Register extension as a Stripe plugin
   // https://stripe.com/docs/building-plugins#setappinfo
@@ -36,6 +37,8 @@ admin.initializeApp();
 
 /* Creates a new invoice using Stripe */
 const createInvoice = async function ({
+  stripeClient,
+  stripeOptions,
   customer,
   orderItems,
   daysUntilDue,
@@ -44,6 +47,8 @@ const createInvoice = async function ({
   transfer_data,
   description = '',
 }: {
+  stripeClient: Stripe;
+  stripeOptions: Stripe.RequestOptions;
   customer: Stripe.Customer;
   orderItems: Array<OrderItem>;
   daysUntilDue: number;
@@ -59,7 +64,7 @@ const createInvoice = async function ({
     // Create an invoice item for each item in the document
     const itemPromises: Array<Promise<Stripe.InvoiceItem>> = orderItems.map(
       (item, index) => {
-        return stripe.invoiceItems.create(
+        return stripeClient.invoiceItems.create(
           {
             customer: customer.id,
             unit_amount: item.amount,
@@ -68,7 +73,10 @@ const createInvoice = async function ({
             description: item.description,
             tax_rates: item.tax_rates ?? [],
           },
-          { idempotencyKey: `invoiceItems-create-${idempotencyKey}-${index}` },
+          {
+            ...stripeOptions,
+            idempotencyKey: `invoiceItems-create-${idempotencyKey}-${index}`,
+          },
         );
       },
     );
@@ -85,9 +93,9 @@ const createInvoice = async function ({
       description,
     };
     if (transfer_data) invoiceCreateParams.transfer_data = transfer_data;
-    const invoice: Stripe.Invoice = await stripe.invoices.create(
+    const invoice: Stripe.Invoice = await stripeClient.invoices.create(
       invoiceCreateParams,
-      { idempotencyKey: `invoices-create-${idempotencyKey}` },
+      { ...stripeOptions, idempotencyKey: `invoices-create-${idempotencyKey}` },
     );
     logs.invoiceCreated(invoice.id, invoice.livemode);
     return invoice;
@@ -103,6 +111,15 @@ export const sendInvoice = functions.handler.firestore.document.onCreate(
     try {
       const payload = snap.data() as InvoicePayload;
       const daysUntilDue = payload.daysUntilDue || config.daysUntilDue;
+      const { orgId } = context.params as { orgId?: string };
+
+      if (!orgId) {
+        logs.stripeError(new Error('Missing orgId in invoice trigger context.'));
+        return;
+      }
+
+      const { stripe: tenantStripe, cfg, stripeOptions } =
+        await withTenantStripe(orgId);
 
       if (
         (payload.email && payload.uid) ||
@@ -140,7 +157,7 @@ export const sendInvoice = functions.handler.firestore.document.onCreate(
 
       // Check to see if there's a Stripe customer associated with the email address
       let customers: Stripe.ApiList<Stripe.Customer> =
-        await stripe.customers.list({ email });
+        await tenantStripe.customers.list({ email }, stripeOptions);
       let customer: Stripe.Customer;
 
       if (customers.data.length) {
@@ -152,7 +169,7 @@ export const sendInvoice = functions.handler.firestore.document.onCreate(
       }
       if (!customer) {
         // Create new Stripe customer with this email
-        customer = await stripe.customers.create(
+        customer = await tenantStripe.customers.create(
           {
             email,
             metadata: {
@@ -160,28 +177,48 @@ export const sendInvoice = functions.handler.firestore.document.onCreate(
                 'Created by the Firebase Extension: Send Invoices using Stripe', // optional metadata, adds a note
             },
           },
-          { idempotencyKey: `customers-create-${eventId}` },
+          { ...stripeOptions, idempotencyKey: `customers-create-${eventId}` },
         );
 
         logs.customerCreated(customer.id, customer.livemode);
       }
 
+      let transfer_data = payload.transfer_data;
+      if (cfg.stripeMode === 'connect' && cfg.stripeAccountId) {
+        const feePct = cfg.applicationFeePercent ?? 0;
+        const invoiceTotal = payload.items.reduce((sum, item) => {
+          const quantity = item.quantity ?? 1;
+          return sum + item.amount * quantity;
+        }, 0);
+        const feeAmount = Math.round(invoiceTotal * (feePct / 100));
+        transfer_data = {
+          destination: cfg.stripeAccountId,
+          ...(feeAmount > 0 ? { amount: feeAmount } : {}),
+        };
+      }
+
       const invoice: Stripe.Invoice = await createInvoice({
+        stripeClient: tenantStripe,
+        stripeOptions,
         customer,
         orderItems: payload.items,
         daysUntilDue,
         idempotencyKey: eventId,
         default_tax_rates: payload.default_tax_rates,
-        transfer_data: payload.transfer_data,
+        transfer_data,
         description: payload.description,
       });
 
       if (invoice) {
         // Email the invoice to the customer
         const finalizedInvoice: Stripe.Invoice =
-          await stripe.invoices.sendInvoice(invoice.id, {
-            idempotencyKey: `invoices-sendInvoice-${eventId}`,
-          });
+          await tenantStripe.invoices.sendInvoice(
+            invoice.id,
+            {
+              ...stripeOptions,
+              idempotencyKey: `invoices-sendInvoice-${eventId}`,
+            },
+          );
         if (finalizedInvoice.status === 'open') {
           // Successfully emailed the invoice
           logs.invoiceSent(
@@ -222,7 +259,7 @@ export const updateInvoice = functions.handler.https.onRequest(
     // use the Stripe webhooks API to make sure
     // this webhook call came from a trusted source
     try {
-      event = stripe.webhooks.constructEvent(
+      event = baseStripe.webhooks.constructEvent(
         req.rawBody,
         req.headers['stripe-signature'],
         config.stripeWebhookSecret,
